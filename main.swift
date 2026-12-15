@@ -68,26 +68,27 @@ final class IndexEngine {
         dbPath = dir.appendingPathComponent("index.db").path
         sqlite3_open(dbPath, &db)
         sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil)
+        // 精简索引结构：
+        // 1) path 不再做 PRIMARY KEY —— SQLite 会把完整路径在自动索引里再存一份，
+        //    157 万行 × 平均 128 字节 ≈ 280MB，而 LIKE 前缀通配根本用不上这棵 B 树。
+        // 2) name/ext/kind/size/mtime/name_lc 上的二级索引全部去掉 —— 查询是 "%关键词%"，
+        //    B 树同样用不上；筛选与排序改为一次顺序扫描 + 内存排序。
+        // 3) 只保留 idx_birth，供无关键字时 ORDER BY birth LIMIT 走索引快路径。
         sqlite3_exec(db, """
         CREATE TABLE IF NOT EXISTS files(
-          path TEXT PRIMARY KEY, name TEXT, ext TEXT, kind TEXT,
+          id INTEGER PRIMARY KEY, path TEXT, name TEXT, ext TEXT, kind TEXT,
           size INTEGER, birth REAL, mtime REAL, isdir INTEGER, name_lc TEXT);
-        CREATE INDEX IF NOT EXISTS idx_name  ON files(name);
-        CREATE INDEX IF NOT EXISTS idx_ext   ON files(ext);
-        CREATE INDEX IF NOT EXISTS idx_kind  ON files(kind);
-        CREATE INDEX IF NOT EXISTS idx_birth ON files(birth);
-        CREATE INDEX IF NOT EXISTS idx_mtime ON files(mtime);
-        CREATE INDEX IF NOT EXISTS idx_size  ON files(size);
         """, nil, nil, nil)
-        // 兼容旧库：补 name_lc 小写冗余列。
-        // 直接对 name 做 COLLATE NOCASE LIKE 会在 95 万行上逐字符折叠，单次 600~1500ms；
-        // 预存小写后用 BINARY LIKE 只需 ~60ms。
+
+        var hasID = false
         var hasNameLC = false
         var info: OpaquePointer?
         if sqlite3_prepare_v2(db, "PRAGMA table_info(files);", -1, &info, nil) == SQLITE_OK {
             while sqlite3_step(info) == SQLITE_ROW {
-                if let p = sqlite3_column_text(info, 1), String(cString: p) == "name_lc" {
-                    hasNameLC = true
+                if let p = sqlite3_column_text(info, 1) {
+                    let col = String(cString: UnsafeRawPointer(p).assumingMemoryBound(to: CChar.self))
+                    if col == "id" { hasID = true }
+                    if col == "name_lc" { hasNameLC = true }
                 }
             }
             sqlite3_finalize(info)
@@ -95,8 +96,21 @@ final class IndexEngine {
         if !hasNameLC {
             sqlite3_exec(db, "ALTER TABLE files ADD COLUMN name_lc TEXT;", nil, nil, nil)
         }
+        // 旧库自动迁移：path 主键 -> 整数主键，丢弃所有用不上的索引并 VACUUM 回收空间。
+        if !hasID {
+            sqlite3_exec(db, """
+            ALTER TABLE files RENAME TO files_old;
+            CREATE TABLE files(
+              id INTEGER PRIMARY KEY, path TEXT, name TEXT, ext TEXT, kind TEXT,
+              size INTEGER, birth REAL, mtime REAL, isdir INTEGER, name_lc TEXT);
+            INSERT INTO files(path,name,ext,kind,size,birth,mtime,isdir,name_lc)
+              SELECT path,name,ext,kind,size,birth,mtime,isdir,name_lc FROM files_old;
+            DROP TABLE files_old;
+            VACUUM;
+            """, nil, nil, nil)
+        }
         sqlite3_exec(db, "UPDATE files SET name_lc = lower(name) WHERE name_lc IS NULL;", nil, nil, nil)
-        sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_nlc ON files(name_lc);", nil, nil, nil)
+        sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_birth ON files(birth);", nil, nil, nil)
     }
 
     func count() -> Int {
