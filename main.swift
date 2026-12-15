@@ -10,8 +10,6 @@ struct FileRecord {
     let name: String
     let ext: String
     let kind: String
-    let size: Int64
-    let birth: Double
     let mtime: Double
 }
 
@@ -19,12 +17,9 @@ struct Filters {
     var name: String = ""
     var kind: String = "全部"
     var exts: [String] = []
-    var minSize: Int64 = 0
-    var birthFrom: Double? = nil
-    var birthTo: Double? = nil
     var mtimeFrom: Double? = nil
     var mtimeTo: Double? = nil
-    var sortColumn: String = "birth"
+    var sortColumn: String = "mtime"
     var ascending: Bool = false
 }
 
@@ -59,6 +54,10 @@ final class IndexEngine {
     private var db: OpaquePointer?
     private let lock = NSLock()
     private(set) var isScanning = false
+    // 父目录 ID -> 完整目录路径。18 万个目录常驻内存（约 20MB），
+    // 查询时拼回完整路径；不再给 157 万个文件各存一份平均 114 字节的父路径。
+    private var dirPaths: [Int64: String] = [:]
+    private var dirIDs: [String: Int64] = [:]
 
     init() {
         let fm = FileManager.default
@@ -68,49 +67,93 @@ final class IndexEngine {
         dbPath = dir.appendingPathComponent("index.db").path
         sqlite3_open(dbPath, &db)
         sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil)
-        // 精简索引结构：
-        // 1) path 不再做 PRIMARY KEY —— SQLite 会把完整路径在自动索引里再存一份，
-        //    157 万行 × 平均 128 字节 ≈ 280MB，而 LIKE 前缀通配根本用不上这棵 B 树。
-        // 2) name/ext/kind/size/mtime/name_lc 上的二级索引全部去掉 —— 查询是 "%关键词%"，
-        //    B 树同样用不上；筛选与排序改为一次顺序扫描 + 内存排序。
-        // 3) 只保留 idx_birth，供无关键字时 ORDER BY birth LIMIT 走索引快路径。
+
         sqlite3_exec(db, """
+        CREATE TABLE IF NOT EXISTS dirs(id INTEGER PRIMARY KEY, path TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS files(
-          id INTEGER PRIMARY KEY, path TEXT, name TEXT, ext TEXT, kind TEXT,
-          size INTEGER, birth REAL, mtime REAL, isdir INTEGER, name_lc TEXT);
+          dir INTEGER NOT NULL, name TEXT NOT NULL, ext TEXT, kind TEXT,
+          mtime REAL NOT NULL, isdir INTEGER NOT NULL,
+          PRIMARY KEY(dir, name)) WITHOUT ROWID;
         """, nil, nil, nil)
 
-        var hasID = false
-        var hasNameLC = false
+        // 旧平表（path 做主键）自动迁移一次；正常启动时不会走到这里。
+        var oldSchema = false
         var info: OpaquePointer?
         if sqlite3_prepare_v2(db, "PRAGMA table_info(files);", -1, &info, nil) == SQLITE_OK {
             while sqlite3_step(info) == SQLITE_ROW {
                 if let p = sqlite3_column_text(info, 1) {
                     let col = String(cString: UnsafeRawPointer(p).assumingMemoryBound(to: CChar.self))
-                    if col == "id" { hasID = true }
-                    if col == "name_lc" { hasNameLC = true }
+                    if col == "path" { oldSchema = true }
                 }
             }
             sqlite3_finalize(info)
         }
-        if !hasNameLC {
-            sqlite3_exec(db, "ALTER TABLE files ADD COLUMN name_lc TEXT;", nil, nil, nil)
+        if oldSchema { migrateOldSchema() }
+        loadDirs()
+    }
+
+    private func loadDirs() {
+        dirPaths.removeAll(keepingCapacity: true)
+        dirIDs.removeAll(keepingCapacity: true)
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT id,path FROM dirs", -1, &st, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(st) }
+        while sqlite3_step(st) == SQLITE_ROW {
+            let id = sqlite3_column_int64(st, 0)
+            let p = colS(st, 1)
+            dirPaths[id] = p
+            dirIDs[p] = id
         }
-        // 旧库自动迁移：path 主键 -> 整数主键，丢弃所有用不上的索引并 VACUUM 回收空间。
-        if !hasID {
-            sqlite3_exec(db, """
-            ALTER TABLE files RENAME TO files_old;
-            CREATE TABLE files(
-              id INTEGER PRIMARY KEY, path TEXT, name TEXT, ext TEXT, kind TEXT,
-              size INTEGER, birth REAL, mtime REAL, isdir INTEGER, name_lc TEXT);
-            INSERT INTO files(path,name,ext,kind,size,birth,mtime,isdir,name_lc)
-              SELECT path,name,ext,kind,size,birth,mtime,isdir,name_lc FROM files_old;
-            DROP TABLE files_old;
-            VACUUM;
-            """, nil, nil, nil)
+    }
+
+    private func migrateOldSchema() {
+        sqlite3_exec(db, """
+        CREATE TABLE IF NOT EXISTS dirs_new(id INTEGER PRIMARY KEY, path TEXT NOT NULL);
+        CREATE TABLE files_new(
+          dir INTEGER NOT NULL, name TEXT NOT NULL, ext TEXT, kind TEXT,
+          mtime REAL NOT NULL, isdir INTEGER NOT NULL,
+          PRIMARY KEY(dir, name)) WITHOUT ROWID;
+        """, nil, nil, nil)
+        var src: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT path,name,ext,kind,mtime,isdir FROM files", -1, &src, nil) == SQLITE_OK else { return }
+        var insDir: OpaquePointer?
+        var insFile: OpaquePointer?
+        sqlite3_prepare_v2(db, "INSERT INTO dirs_new(path) VALUES(?)", -1, &insDir, nil)
+        sqlite3_prepare_v2(db, "INSERT INTO files_new(dir,name,ext,kind,mtime,isdir) VALUES(?,?,?,?,?,?)", -1, &insFile, nil)
+        var cache: [String: Int64] = [:]
+        sqlite3_exec(db, "BEGIN TRANSACTION", nil, nil, nil)
+        while sqlite3_step(src) == SQLITE_ROW {
+            let path = colS(src, 0)
+            let name = colS(src, 1)
+            let ext = colS(src, 2)
+            let kind = colS(src, 3)
+            let mtime = sqlite3_column_double(src, 4)
+            let isdir = sqlite3_column_int(src, 5)
+            let parent = (path as NSString).deletingLastPathComponent
+            var did: Int64
+            if let cached = cache[parent] { did = cached } else {
+                sqlite3_bind_text(insDir, 1, cstr(parent), -1, SQLITE_TRANSIENT)
+                sqlite3_step(insDir); sqlite3_reset(insDir)
+                did = sqlite3_last_insert_rowid(db)
+                cache[parent] = did
+            }
+            sqlite3_bind_int64(insFile, 1, did)
+            sqlite3_bind_text(insFile, 2, cstr(name), -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(insFile, 3, cstr(ext), -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(insFile, 4, cstr(kind), -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(insFile, 5, mtime)
+            sqlite3_bind_int(insFile, 6, isdir)
+            sqlite3_step(insFile); sqlite3_reset(insFile)
         }
-        sqlite3_exec(db, "UPDATE files SET name_lc = lower(name) WHERE name_lc IS NULL;", nil, nil, nil)
-        sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_birth ON files(birth);", nil, nil, nil)
+        sqlite3_finalize(src); sqlite3_finalize(insDir); sqlite3_finalize(insFile)
+        sqlite3_exec(db, """
+        COMMIT;
+        DROP TABLE files;
+        DROP TABLE dirs;
+        ALTER TABLE dirs_new RENAME TO dirs;
+        ALTER TABLE files_new RENAME TO files;
+        VACUUM;
+        """, nil, nil, nil)
     }
 
     func count() -> Int {
@@ -137,13 +180,16 @@ final class IndexEngine {
                 return
             }
             self.lock.lock()
-            sqlite3_exec(db, "DELETE FROM files; BEGIN TRANSACTION;", nil, nil, nil)
-            var stmt: OpaquePointer?
-            let sql = "INSERT OR REPLACE INTO files(path,name,ext,kind,size,birth,mtime,isdir,name_lc) VALUES(?,?,?,?,?,?,?,?,?)"
-            let prepOK = sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK
+            sqlite3_exec(db, "DELETE FROM files; DELETE FROM dirs; BEGIN TRANSACTION;", nil, nil, nil)
+            self.dirPaths.removeAll(keepingCapacity: true)
+            self.dirIDs.removeAll(keepingCapacity: true)
+            var insDir: OpaquePointer?
+            var insFile: OpaquePointer?
+            let dirOK = sqlite3_prepare_v2(db, "INSERT INTO dirs(path) VALUES(?)", -1, &insDir, nil) == SQLITE_OK
+            let fileOK = sqlite3_prepare_v2(db, "INSERT INTO files(dir,name,ext,kind,mtime,isdir) VALUES(?,?,?,?,?,?)", -1, &insFile, nil) == SQLITE_OK
             self.lock.unlock()
 
-            guard prepOK else {
+            guard dirOK && fileOK else {
                 DispatchQueue.main.async { self.isScanning = false; done(0, "索引准备失败") }
                 return
             }
@@ -156,12 +202,13 @@ final class IndexEngine {
             guard let en = fm.enumerator(at: root, includingPropertiesForKeys: keys,
                                          options: [.skipsPackageDescendants],
                                          errorHandler: { _, _ in true }) else {
-                sqlite3_finalize(stmt)
+                sqlite3_finalize(insDir); sqlite3_finalize(insFile)
                 DispatchQueue.main.async { self.isScanning = false; done(0, "无法访问该目录") }
                 return
             }
 
-            typealias Row = (String, String, String, String, Int64, Double, Double, Int32)
+            // (父目录, 名称, 扩展名, 类型, 修改时间, 是否目录)
+            typealias Row = (String, String, String, String, Double, Int32)
             var batch: [Row] = []
             var total = 0
 
@@ -169,17 +216,21 @@ final class IndexEngine {
                 guard !batch.isEmpty else { return }
                 self.lock.lock()
                 for r in batch {
-                    sqlite3_bind_text(stmt, 1, cstr(r.0), -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, cstr(r.1), -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 3, cstr(r.2), -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 4, cstr(r.3), -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_int64(stmt, 5, r.4)
-                    sqlite3_bind_double(stmt, 6, r.5)
-                    sqlite3_bind_double(stmt, 7, r.6)
-                    sqlite3_bind_int(stmt, 8, r.7)
-                    sqlite3_bind_text(stmt, 9, cstr(r.1.lowercased()), -1, SQLITE_TRANSIENT)
-                    sqlite3_step(stmt)
-                    sqlite3_reset(stmt)
+                    var did: Int64
+                    if let cached = self.dirIDs[r.0] { did = cached } else {
+                        sqlite3_bind_text(insDir, 1, cstr(r.0), -1, SQLITE_TRANSIENT)
+                        sqlite3_step(insDir); sqlite3_reset(insDir)
+                        did = sqlite3_last_insert_rowid(db)
+                        self.dirIDs[r.0] = did
+                        self.dirPaths[did] = r.0
+                    }
+                    sqlite3_bind_int64(insFile, 1, did)
+                    sqlite3_bind_text(insFile, 2, cstr(r.1), -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(insFile, 3, cstr(r.2), -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(insFile, 4, cstr(r.3), -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_double(insFile, 5, r.4)
+                    sqlite3_bind_int(insFile, 6, r.5)
+                    sqlite3_step(insFile); sqlite3_reset(insFile)
                 }
                 sqlite3_exec(db, "COMMIT; BEGIN TRANSACTION;", nil, nil, nil)
                 self.lock.unlock()
@@ -197,12 +248,9 @@ final class IndexEngine {
                 let name = rv.name ?? url.lastPathComponent
                 let ext = url.pathExtension.lowercased()
                 let kind = isDir ? "文件夹" : (kindMap[ext] ?? "其他")
-                let size = Int64(rv.fileSize ?? 0)
-                // macOS 上 creationDate == APFS birth time（真实落盘时间）
-                let birth = (rv.creationDate ?? rv.contentModificationDate ?? Date()).timeIntervalSince1970
                 let mtime = (rv.contentModificationDate ?? Date()).timeIntervalSince1970
 
-                batch.append((path, name, ext, kind, size, birth, mtime, isDir ? 1 : 0))
+                batch.append(((path as NSString).deletingLastPathComponent, name, ext, kind, mtime, isDir ? 1 : 0))
                 total += 1
                 if batch.count >= 1000 {
                     flush()
@@ -213,7 +261,7 @@ final class IndexEngine {
             flush()
             self.lock.lock()
             sqlite3_exec(db, "COMMIT;", nil, nil, nil)
-            sqlite3_finalize(stmt)
+            sqlite3_finalize(insDir); sqlite3_finalize(insFile)
             self.lock.unlock()
 
             DispatchQueue.main.async {
@@ -229,9 +277,8 @@ final class IndexEngine {
         var binds: [String] = []
 
         if !f.name.isEmpty {
-            // 用预存的小写列做 BINARY 匹配，避免 COLLATE NOCASE 逐字符折叠。
-            // 参数同样转小写；中文不受影响，英文大小写不敏感。
-            clauses.append("name_lc LIKE ?")
+            // 不存小写冗余列：lower(name) 比 name_lc LIKE 慢约 70ms，但省下 3800 万字节。
+            clauses.append("lower(name) LIKE ?")
             binds.append("%\(f.name.lowercased())%")
         }
         if f.kind != "全部" && !f.kind.isEmpty {
@@ -242,27 +289,17 @@ final class IndexEngine {
             clauses.append("ext IN (\(f.exts.map { _ in "?" }.joined(separator: ",")))")
             binds.append(contentsOf: f.exts)
         }
-        if f.minSize > 0 {
-            clauses.append("size >= ?")
-            binds.append(String(f.minSize))
-        }
-        if let v = f.birthFrom { clauses.append("birth >= ?"); binds.append(String(v)) }
-        if let v = f.birthTo   { clauses.append("birth <= ?"); binds.append(String(v)) }
         if let v = f.mtimeFrom { clauses.append("mtime >= ?"); binds.append(String(v)) }
         if let v = f.mtimeTo   { clauses.append("mtime <= ?"); binds.append(String(v)) }
 
         let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
-        let allowed = ["name", "kind", "size", "birth", "mtime", "path"]
-        let col = allowed.contains(f.sortColumn) ? f.sortColumn : "birth"
+        let allowed = ["name", "kind", "mtime", "path"]
+        let col = allowed.contains(f.sortColumn) ? f.sortColumn : "mtime"
         let dir = f.ascending ? "ASC" : "DESC"
-
-        // 有文件名关键字时 LIKE 必须全表扫描；若再带 ORDER BY，优化器会误用 idx_birth
-        // 逐行回表，实测 600~1500ms。用 NOT INDEXED 顺序扫 + Swift 内存排序降至 ~120ms。
-        // 无关键字时可安全走 idx_birth 索引，直接 LIMIT 取最新 20000 条（~30ms）。
-        let memSort = !f.name.isEmpty
-        let indexHint = memSort ? "NOT INDEXED" : ""
+        // 路径要在 Swift 里用父目录字典拼出来，无法交给 SQL 排序。
+        let memSort = !f.name.isEmpty || col == "path"
         let orderSQL = memSort ? "" : "ORDER BY \(col) \(dir) LIMIT 20001"
-        let sql = "SELECT path,name,ext,kind,size,birth,mtime FROM files \(indexHint) \(whereSQL) \(orderSQL)"
+        let sql = "SELECT dir,name,ext,kind,mtime,isdir FROM files \(whereSQL) \(orderSQL)"
 
         var st: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return ([], false) }
@@ -273,11 +310,12 @@ final class IndexEngine {
 
         var rows: [FileRecord] = []
         while sqlite3_step(st) == SQLITE_ROW {
+            let name = colS(st, 1)
+            let parent = dirPaths[sqlite3_column_int64(st, 0)] ?? ""
+            let path = parent == "/" ? "/" + name : parent + "/" + name
             rows.append(FileRecord(
-                path: colS(st, 0), name: colS(st, 1), ext: colS(st, 2), kind: colS(st, 3),
-                size: sqlite3_column_int64(st, 4),
-                birth: sqlite3_column_double(st, 5),
-                mtime: sqlite3_column_double(st, 6)
+                path: path, name: name, ext: colS(st, 2), kind: colS(st, 3),
+                mtime: sqlite3_column_double(st, 4)
             ))
         }
         if memSort {
@@ -285,10 +323,8 @@ final class IndexEngine {
                 switch col {
                 case "name":  return f.ascending ? a.name < b.name : a.name > b.name
                 case "kind":  return f.ascending ? a.kind < b.kind : a.kind > b.kind
-                case "size":  return f.ascending ? a.size < b.size : a.size > b.size
-                case "mtime": return f.ascending ? a.mtime < b.mtime : a.mtime > b.mtime
                 case "path":  return f.ascending ? a.path < b.path : a.path > b.path
-                default:      return f.ascending ? a.birth < b.birth : a.birth > b.birth
+                default:      return f.ascending ? a.mtime < b.mtime : a.mtime > b.mtime
                 }
             }
         }
@@ -512,7 +548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     private let engine = IndexEngine()
     private var records: [FileRecord] = []
     private var truncated = false
-    private var currentSort = NSSortDescriptor(key: "birth", ascending: false)
+    private var currentSort = NSSortDescriptor(key: "mtime", ascending: false)
 
     private var searchField: NSSearchField!
     private var scopePopup: NSPopUpButton!
@@ -521,10 +557,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     private var extPanel: NSWindow?
     private var extPickerVC: ExtPickerController?
     private var selectedExts: Set<String> = []
-    private var sizePopup: NSPopUpButton!
-    private var minSizeField: NSTextField!
-    private var maxSizeField: NSTextField!
-    private var birthGroup: DateFilterGroup!
     private var mtimeGroup: DateFilterGroup!
     private var statusLabel: NSTextField!
     private var fontSlider: NSSlider!
@@ -779,7 +811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         scopePopup = popup(["用户目录", "启动磁盘（全部文件）"], width: 180)
         place(scopePopup, 776, 588, 180, 26, mask: [.maxYMargin, .minXMargin])
 
-        // ---- 第 2 行：类型 / 扩展名 / 大小 ----
+        // ---- 第 2 行：类型 / 扩展名 ----
         place(label("类型"), 14, 552, 34, 22)
         kindPopup = popup(["全部", "文档", "图片", "视频", "音频", "压缩包", "代码", "字体", "其他", "文件夹"], width: 90)
         kindPopup.target = self; kindPopup.action = #selector(doSearch)
@@ -791,19 +823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         extButton.font = NSFont.systemFont(ofSize: 11)
         place(extButton, 200, 550, 150, 26)
 
-        place(label("大小"), 344, 552, 34, 22)
-        sizePopup = popup(["不限大小", "> 1 MB", "> 10 MB", "> 100 MB", "> 1 GB"], width: 110)
-        place(sizePopup, 380, 550, 110, 26)
-
-        place(label("区间"), 502, 552, 32, 22)
-        minSizeField = field("最小 MB", width: 72)
-        place(minSizeField, 536, 550, 72, 26)
-        place(label("—"), 612, 552, 14, 22)
-        maxSizeField = field("最大 MB", width: 72)
-        place(maxSizeField, 630, 550, 72, 26)
-
-        // ---- 第 3 行：落盘时间 / 修改时间 ----
-        birthGroup = DateFilterGroup(label: "落盘时间")
+        // ---- 第 3 行：修改时间 ----
         mtimeGroup = DateFilterGroup(label: "修改时间")
         func placeDate(_ g: DateFilterGroup, _ x0: CGFloat) {
             for v in [g.popup, g.fromPicker, g.toPicker] {
@@ -816,8 +836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
             place(label("至"), x0 + 314, 512, 18, 22)
             place(g.toPicker, x0 + 334, 510, 110, 26)
         }
-        placeDate(birthGroup, 14)
-        placeDate(mtimeGroup, 522)
+        placeDate(mtimeGroup, 14)
 
         // ---- 第 4 行：按钮 / 状态 / 字号 ----
         let searchBtn = button("搜索", action: #selector(doSearch), width: 70)
@@ -856,15 +875,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         tableView.doubleAction = #selector(openSelected)
 
         let cols: [(String, String, CGFloat)] = [
-            ("name", "名称", 230), ("kind", "类型", 72), ("size", "大小", 88),
-            ("birth", "落盘时间", 145), ("mtime", "修改时间", 145), ("path", "路径", 330)
+            ("name", "名称", 260), ("kind", "类型", 80), ("mtime", "修改时间", 150), ("path", "路径", 420)
         ]
         for (id, title, w) in cols {
             let c = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
             c.title = title
             c.width = w
             c.minWidth = 50
-            c.sortDescriptorPrototype = NSSortDescriptor(key: id, ascending: id != "birth")
+            c.sortDescriptorPrototype = NSSortDescriptor(key: id, ascending: id != "mtime")
             tableView.addTableColumn(c)
         }
         tableView.sortDescriptors = [currentSort]
@@ -906,19 +924,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
 
         f.exts = selectedExts.sorted()
 
-        let presets: [Int64] = [0, 1024 * 1024, 10 * 1024 * 1024, 100 * 1024 * 1024, 1024 * 1024 * 1024]
-        var pidx = sizePopup.indexOfSelectedItem
-        if pidx < 0 || pidx >= presets.count { pidx = 0 }
-        var minBytes = presets[pidx]
-        let customMin = Double(minSizeField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 0
-        if customMin > 0 { minBytes = Int64(customMin * 1024 * 1024) }
-        f.minSize = minBytes
-
-        if let r = birthGroup.range() { f.birthFrom = r.0; f.birthTo = r.1 }
         if let r = mtimeGroup.range() { f.mtimeFrom = r.0; f.mtimeTo = r.1 }
 
         if let sd = tableView.sortDescriptors.first {
-            f.sortColumn = sd.key ?? "birth"
+            f.sortColumn = sd.key ?? "mtime"
             f.ascending = sd.ascending
             currentSort = sd
         }
@@ -962,10 +971,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         kindPopup.selectItem(at: 0)
         selectedExts.removeAll()
         updateExtButtonTitle()
-        sizePopup.selectItem(at: 0)
-        minSizeField.stringValue = ""
-        maxSizeField.stringValue = ""
-        birthGroup.popup.selectItem(at: 0)
         mtimeGroup.popup.selectItem(at: 0)
         doSearch()
     }
@@ -1062,8 +1067,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
         switch id {
         case "name": text = r.name
         case "kind": text = r.kind
-        case "size": text = formatSize(r.size)
-        case "birth": text = formatDate(r.birth)
         case "mtime": text = formatDate(r.mtime)
         case "path": text = (r.path as NSString).deletingLastPathComponent
         default: text = ""
@@ -1096,13 +1099,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTa
     }
 
     func menu(for column: NSTableColumn?, row: Int) -> NSMenu? { contextMenu }
-
-    private func formatSize(_ b: Int64) -> String {
-        if b >= 1_073_741_824 { return String(format: "%.2f GB", Double(b) / 1_073_741_824) }
-        if b >= 1_048_576 { return String(format: "%.1f MB", Double(b) / 1_048_576) }
-        if b >= 1024 { return String(format: "%.0f KB", Double(b) / 1024) }
-        return "\(b) B"
-    }
 
     private func formatDate(_ t: Double) -> String {
         let f = DateFormatter()
